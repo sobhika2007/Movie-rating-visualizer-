@@ -1,0 +1,101 @@
+// server.js
+const express = require("express");
+const Database = require("better-sqlite3");
+const bodyParser = require("body-parser");
+const cors = require("cors");
+
+const app = express();
+app.use(cors());
+app.use(bodyParser.json());
+
+// SQLite setup
+const db = new Database("./movies.db");
+db.exec(`
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS movies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  year INTEGER,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ratings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  movie_id INTEGER NOT NULL,
+  score INTEGER NOT NULL CHECK(score >= 1 AND score <= 10),
+  comment TEXT,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY(movie_id) REFERENCES movies(id) ON DELETE CASCADE
+);
+`);
+
+// Helper: check if movie exists
+function movieExists(id) {
+  return !!db.prepare("SELECT 1 FROM movies WHERE id = ?").get(id);
+}
+
+// Add movie
+app.post("/movies", (req, res) => {
+  const { title, year } = req.body;
+  if (!title) return res.status(400).json({ error: "title required" });
+  const info = db
+    .prepare("INSERT INTO movies (title, year) VALUES (?, ?)")
+    .run(title, year || null);
+  res.status(201).json(db.prepare("SELECT * FROM movies WHERE id = ?").get(info.lastInsertRowid));
+});
+
+// List movies with avg & count
+app.get("/movies", (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT m.*,
+              IFNULL(ROUND(AVG(r.score),2),0) as avg_rating,
+              COUNT(r.id) as rating_count
+       FROM movies m
+       LEFT JOIN ratings r ON r.movie_id = m.id
+       GROUP BY m.id`
+    )
+    .all();
+  res.json(rows);
+});
+
+// Add rating
+app.post("/movies/:id/ratings", (req, res) => {
+  const movieId = Number(req.params.id);
+  if (!movieExists(movieId)) return res.status(404).json({ error: "movie not found" });
+
+  const { score, comment } = req.body;
+  if (!Number.isInteger(score) || score < 1 || score > 10) {
+    return res.status(400).json({ error: "score must be 1..10" });
+  }
+
+  const info = db
+    .prepare("INSERT INTO ratings (movie_id, score, comment) VALUES (?, ?, ?)")
+    .run(movieId, score, comment || null);
+  res.status(201).json(db.prepare("SELECT * FROM ratings WHERE id = ?").get(info.lastInsertRowid));
+});
+
+// Ratings summary
+app.get("/movies/:id/ratings-summary", (req, res) => {
+  const movieId = Number(req.params.id);
+  if (!movieExists(movieId)) return res.status(404).json({ error: "movie not found" });
+
+  const stats = db
+    .prepare(
+      "SELECT ROUND(AVG(score),2) as avg_rating, COUNT(*) as rating_count FROM ratings WHERE movie_id = ?"
+    )
+    .get(movieId);
+
+  const histogram = {};
+  for (let i = 1; i <= 10; i++) histogram[i] = 0;
+  db.prepare("SELECT score, COUNT(*) c FROM ratings WHERE movie_id = ? GROUP BY score")
+    .all(movieId)
+    .forEach((r) => (histogram[r.score] = r.c));
+
+  res.json({ movie_id: movieId, ...stats, histogram });
+});
+
+// Start server
+const PORT = 4000;
+app.listen(PORT, () => console.log(`Movie rating backend running at http://localhost:${PORT}`));
